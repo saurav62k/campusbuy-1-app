@@ -1,0 +1,418 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (CampusBuy — project: campusbuy-1)
+// ===============================================================
+//
+// Collection: user_lookups
+// Document ID: {userId} — 10-digit Enrollment Number or Teacher ID (max 50 chars)
+// Purpose: Maps Enrollment Number / Teacher ID -> email for unauthenticated login lookup.
+// Fields:
+//   - uid: string (required, immutable, must equal request.auth.uid)
+//   - email: string (required, valid email <= 254 chars, must equal request.auth.token.email)
+//
+// Collection: users
+// Document ID: {uid} — Firebase Auth UID
+// Note: Read is intentionally allowed for authenticated users to support duplicate ID
+// checks during register(), real-time presence in ChatScreen, and receiver lookups
+// in sendMessage(). See PII note below — recommend splitting public fields later.
+// Fields:
+//   - id: string (required, immutable, must equal {uid})
+//   - userId: string (required, immutable, 10 digits on create, 1..50 chars on update)
+//   - email: string (required, immutable, valid email <= 254 chars, matches token email on create)
+//   - name: string (required, 1..100 chars)
+//   - role: string (required, immutable, enum: ['STUDENT', 'TEACHER'])
+//   - address: string (required, 0..200 chars)
+//   - lastOnline: string (required, '' | 'online' | numeric epoch millis <= 20 digits)
+//   - createdAt: string (required, immutable, numeric epoch millis <= 20 digits)
+//
+// Collection: products
+// Document ID: {productId} — auto-generated Firestore ID
+// Fields:
+//   - id: string (required, immutable, must equal {productId})
+//   - title: string (required, 1..200 chars)
+//   - description: string (required, 1..3000 chars)
+//   - price: number (required, > 0 and <= 10000000)
+//   - category: string (required, enum: ['Books', 'Electronics', 'Stationary',
+//               'Vehicles', 'Household Items', 'Clothing', 'Others'])
+//   - condition: string (required, enum: ['New', 'Like New', 'Good', 'Fair'])
+//   - imageBase64: string | null (required, nullable, <= 350000 chars)
+//   - imagesList: list<string> (required, max 3 items, each non-empty <= 350000 chars)
+//   - seller: map<User> (required, immutable, seller.id == request.auth.uid on create)
+//   - status: string (required, 'AVAILABLE' on create; transition AVAILABLE -> SOLD only)
+//   - address: string (required, 0..200 chars)
+//   - createdAt: string (required, immutable, numeric epoch millis <= 20 digits)
+//
+// Collection: chat_messages
+// Document ID: {msgId} — auto-generated Firestore ID
+// Fields (immutable — no update/delete):
+//   - id: string (required, must equal {msgId})
+//   - sender: map<User> (required, strict, sender.id == request.auth.uid)
+//   - receiver: map<User> (required, allows fallback empty fields, receiver.id != request.auth.uid)
+//   - product: map<Product> (required, allows fallback empty fields if product was deleted)
+//   - content: string (required, 1..2000 chars)
+//   - timestamp: string (required, numeric epoch millis <= 20 digits)
+//
+// Collection: orders
+// Document ID: {orderId} — auto-generated Firestore ID
+// Fields (immutable — no update/delete):
+//   - id: string (required, must equal {orderId})
+//   - product: map<Product> (required, product.seller.id == seller.id, matches live AVAILABLE product)
+//   - buyer: map<User> (required, strict, buyer.id == request.auth.uid)
+//   - seller: map<User> (required, strict, seller.id != request.auth.uid)
+//   - price: number (required, > 0 and <= 10000000, matches product.price & live product price)
+//   - paymentMethod: string (required, 1..50 chars)
+//   - paymentStatus: string (required, enum: ['PENDING', 'COMPLETED', 'FAILED'])
+//   - orderStatus: string (required, enum: ['IN_PROGRESS', 'COMPLETED', 'DELIVERED', 'CANCELLED'])
+//   - transactionId: string | null (required, nullable, 1..100 chars if string)
+//   - createdAt: string (required, numeric epoch millis <= 20 digits)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function hasEmailClaim() {
+      return isAuthenticated()
+             && ('email' in request.auth.token)
+             && request.auth.token.email is string;
+    }
+
+    function matchesAuthEmail(email) {
+      return hasEmailClaim() && email == request.auth.token.email;
+    }
+
+    function hasExactKeys(data, allowedKeys) {
+      return data is map
+             && data.keys().hasOnly(allowedKeys)
+             && data.keys().hasAll(allowedKeys);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidDocId(id) {
+      return id is string
+             && id.size() >= 1
+             && id.size() <= 128
+             && id != '.'
+             && id != '..'
+             && id.matches("^[^/]+$");
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string
+             && val.size() >= minLen
+             && val.size() <= maxLen;
+    }
+
+    function isValidDigitString(val, minLen, maxLen) {
+      return isValidString(val, minLen, maxLen)
+             && val.matches("^[0-9]+$");
+    }
+
+    function isValidEmail(email) {
+      return isValidString(email, 5, 254)
+             && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidEmailOrEmpty(email) {
+      return email is string && (email == '' || isValidEmail(email));
+    }
+
+    function isValidLastOnline(val) {
+      return val is string
+             && (val == '' || val == 'online' || isValidDigitString(val, 1, 20));
+    }
+
+    function isValidImageString(val) {
+      return isValidString(val, 1, 350000);
+    }
+
+    function isValidOptionalImageBase64(val) {
+      return val == null || isValidString(val, 0, 350000);
+    }
+
+    // Up to 3 Base64-encoded JPEG images (<= 800px, quality 60).
+    function isValidImagesList(images) {
+      return images is list
+             && images.size() <= 3
+             && (images.size() < 1 || isValidImageString(images[0]))
+             && (images.size() < 2 || isValidImageString(images[1]))
+             && (images.size() < 3 || isValidImageString(images[2]));
+    }
+
+    function isValidCategory(category) {
+      return category in [
+        'Books',
+        'Electronics',
+        'Stationary',
+        'Vehicles',
+        'Household Items',
+        'Clothing',
+        'Others'
+      ];
+    }
+
+    function isValidCondition(condition) {
+      return condition in ['New', 'Like New', 'Good', 'Fair'];
+    }
+
+    function isValidRole(role) {
+      return role in ['STUDENT', 'TEACHER'];
+    }
+
+    // ===============================================================
+    // Domain Validators (invoked on both create and update)
+    // ===============================================================
+
+    function userKeys() {
+      return ['id', 'userId', 'email', 'name', 'role', 'address', 'lastOnline', 'createdAt'];
+    }
+
+    function isValidUserMap(data, strict) {
+      return hasExactKeys(data, userKeys())
+             && (strict ? isValidDocId(data.id) : isValidString(data.id, 0, 128))
+             && isValidString(data.userId, strict ? 1 : 0, 50)
+             && (strict ? isValidEmail(data.email) : isValidEmailOrEmpty(data.email))
+             && isValidString(data.name, strict ? 1 : 0, 100)
+             && (strict ? isValidRole(data.role) : (data.role == '' || isValidRole(data.role)))
+             && isValidString(data.address, 0, 200)
+             && isValidLastOnline(data.lastOnline)
+             && (data.createdAt == '' || isValidDigitString(data.createdAt, 1, 20));
+    }
+
+    function isValidUserLookup(userId, data) {
+      return isValidDocId(userId)
+             && userId.size() <= 50
+             && hasOnlyAllowedFields(['uid', 'email'])
+             && hasRequiredFields(['uid', 'email'])
+             && isValidDocId(data.uid)
+             && isValidEmail(data.email);
+    }
+
+    function isValidUser(uid, data) {
+      return isValidDocId(uid)
+             && isValidUserMap(data, true)
+             && data.id == uid;
+    }
+
+    function productKeys() {
+      return [
+        'id', 'title', 'description', 'price', 'category', 'condition',
+        'imageBase64', 'imagesList', 'seller', 'status', 'address', 'createdAt'
+      ];
+    }
+
+    function isValidProduct(productId, data) {
+      return isValidDocId(productId)
+             && hasExactKeys(data, productKeys())
+             && data.id == productId
+             && isValidString(data.title, 1, 200)
+             && isValidString(data.description, 1, 3000)
+             && data.price is number
+             && data.price > 0
+             && data.price <= 10000000
+             && isValidCategory(data.category)
+             && isValidCondition(data.condition)
+             && isValidOptionalImageBase64(data.imageBase64)
+             && isValidImagesList(data.imagesList)
+             && isValidUserMap(data.seller, true)
+             && data.status in ['AVAILABLE', 'SOLD']
+             && isValidString(data.address, 0, 200)
+             && isValidDigitString(data.createdAt, 1, 20);
+    }
+
+    function isValidProductStatusTransition() {
+      return request.resource.data.status == resource.data.status
+             || (resource.data.status == 'AVAILABLE'
+                 && request.resource.data.status == 'SOLD');
+    }
+
+    // Allows fallback empty values produced by FirebaseManager.sendMessage()
+    // when a referenced product document has been deleted.
+    function isValidEmbeddedProduct(data) {
+      return hasExactKeys(data, productKeys())
+             && isValidDocId(data.id)
+             && isValidString(data.title, 0, 200)
+             && isValidString(data.description, 0, 3000)
+             && data.price is number
+             && data.price >= 0
+             && data.price <= 10000000
+             && (data.category == '' || isValidCategory(data.category))
+             && (data.condition == '' || isValidCondition(data.condition))
+             && isValidOptionalImageBase64(data.imageBase64)
+             && isValidImagesList(data.imagesList)
+             && isValidUserMap(data.seller, false)
+             && data.status in ['', 'AVAILABLE', 'SOLD']
+             && isValidString(data.address, 0, 200)
+             && (data.createdAt == '' || isValidDigitString(data.createdAt, 1, 20));
+    }
+
+    function isValidChatMessage(msgId, data) {
+      return isValidDocId(msgId)
+             && hasOnlyAllowedFields(['id', 'sender', 'receiver', 'product', 'content', 'timestamp'])
+             && hasRequiredFields(['id', 'sender', 'receiver', 'product', 'content', 'timestamp'])
+             && data.id == msgId
+             && isValidUserMap(data.sender, true)
+             && isValidUserMap(data.receiver, false)
+             && isValidDocId(data.receiver.id)
+             && data.receiver.id != data.sender.id
+             && isValidEmbeddedProduct(data.product)
+             && isValidString(data.content, 1, 2000)
+             && isValidDigitString(data.timestamp, 1, 20);
+    }
+
+    function matchesLiveProductData(liveProduct, orderData) {
+      return liveProduct.status == 'AVAILABLE'
+             && liveProduct.seller.id == orderData.seller.id
+             && liveProduct.price == orderData.price;
+    }
+
+    function matchesLiveProductForOrder(orderData) {
+      let productPath = /databases/$(database)/documents/products/$(orderData.product.id);
+      return exists(productPath)
+             && matchesLiveProductData(get(productPath).data, orderData);
+    }
+
+    function isValidOrder(orderId, data) {
+      return isValidDocId(orderId)
+             && hasOnlyAllowedFields([
+                  'id', 'product', 'buyer', 'seller', 'price',
+                  'paymentMethod', 'paymentStatus', 'orderStatus',
+                  'transactionId', 'createdAt'
+                ])
+             && hasRequiredFields([
+                  'id', 'product', 'buyer', 'seller', 'price',
+                  'paymentMethod', 'paymentStatus', 'orderStatus',
+                  'transactionId', 'createdAt'
+                ])
+             && data.id == orderId
+             && isValidEmbeddedProduct(data.product)
+             && isValidUserMap(data.buyer, true)
+             && isValidUserMap(data.seller, true)
+             && data.seller.id != data.buyer.id
+             && data.product.seller.id == data.seller.id
+             && data.price is number
+             && data.price > 0
+             && data.price <= 10000000
+             && data.price == data.product.price
+             && isValidString(data.paymentMethod, 1, 50)
+             && data.paymentStatus in ['PENDING', 'COMPLETED', 'FAILED']
+             && data.orderStatus in ['IN_PROGRESS', 'COMPLETED', 'DELIVERED', 'CANCELLED']
+             && (data.transactionId == null || isValidString(data.transactionId, 1, 100))
+             && isValidDigitString(data.createdAt, 1, 20);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Single-document lookup for Enrollment Number / Teacher ID -> email during login.
+    // Listing is blocked so user emails cannot be scraped.
+    match /user_lookups/{userId} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isAuthenticated()
+                    && isValidUserLookup(userId, request.resource.data)
+                    && request.resource.data.uid == request.auth.uid
+                    && matchesAuthEmail(request.resource.data.email);
+      allow update: if isAuthenticated()
+                    && isValidUserLookup(userId, request.resource.data)
+                    && resource.data.uid == request.auth.uid
+                    && request.resource.data.uid == request.auth.uid
+                    && matchesAuthEmail(request.resource.data.email);
+      allow delete: if isAuthenticated()
+                    && resource.data.uid == request.auth.uid;
+    }
+
+    // User profiles: readable by signed-in users (required by register() duplicate ID check,
+    // chat presence listener, and sendMessage() receiver fetch); writable only by owner.
+    // Note: contains email & address (PII). Consider splitting public fields to users_public
+    // and moving duplicate-ID checks to a Cloud Function for stronger PII isolation.
+    match /users/{uid} {
+      allow read: if isAuthenticated();
+      allow create: if isOwner(uid)
+                    && isValidUser(uid, request.resource.data)
+                    && isValidDigitString(request.resource.data.userId, 10, 10)
+                    && isValidDigitString(request.resource.data.createdAt, 1, 20)
+                    && matchesAuthEmail(request.resource.data.email);
+      allow update: if isOwner(uid)
+                    && isValidUser(uid, request.resource.data)
+                    && areImmutableFieldsUnchanged(['id', 'userId', 'email', 'role', 'createdAt']);
+      allow delete: if isOwner(uid);
+    }
+
+    // Marketplace products: readable by signed-in users; created, updated, and deleted
+    // only by the seller. Note: FirebaseManager.createOrder() (currently unused in UI)
+    // attempts to update status to "SOLD" as the buyer and will be denied by this rule.
+    match /products/{productId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated()
+                    && isValidProduct(productId, request.resource.data)
+                    && request.resource.data.seller.id == request.auth.uid
+                    && matchesAuthEmail(request.resource.data.seller.email)
+                    && request.resource.data.status == 'AVAILABLE';
+      allow update: if isAuthenticated()
+                    && resource.data.seller.id == request.auth.uid
+                    && isValidProduct(productId, request.resource.data)
+                    && areImmutableFieldsUnchanged(['id', 'seller', 'createdAt'])
+                    && isValidProductStatusTransition();
+      allow delete: if isAuthenticated()
+                    && resource.data.seller.id == request.auth.uid;
+    }
+
+    // Private chat messages: only sender and receiver can read; sender can create.
+    // Messages are immutable (no update/delete).
+    match /chat_messages/{msgId} {
+      allow read: if isAuthenticated()
+                  && (resource.data.sender.id == request.auth.uid
+                      || resource.data.receiver.id == request.auth.uid);
+      allow create: if isAuthenticated()
+                    && isValidChatMessage(msgId, request.resource.data)
+                    && request.resource.data.sender.id == request.auth.uid
+                    && matchesAuthEmail(request.resource.data.sender.email);
+      allow update, delete: if false;
+    }
+
+    // Orders: only buyer and seller can read; buyer can create against a live AVAILABLE product.
+    // Orders are immutable (no update/delete).
+    match /orders/{orderId} {
+      allow read: if isAuthenticated()
+                  && (resource.data.buyer.id == request.auth.uid
+                      || resource.data.seller.id == request.auth.uid);
+      allow create: if isAuthenticated()
+                    && isValidOrder(orderId, request.resource.data)
+                    && request.resource.data.buyer.id == request.auth.uid
+                    && matchesAuthEmail(request.resource.data.buyer.email)
+                    && matchesLiveProductForOrder(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // Explicit default deny for all other paths and subcollections.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
